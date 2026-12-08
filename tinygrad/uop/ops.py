@@ -586,9 +586,8 @@ class UOp(Mixin, metaclass=UOpMetaClass):
   def barrier(self, *src:UOp): return UOp(Ops.BARRIER, src=(self,)+src)
   @staticmethod
   def ins(op, src:tuple[UOp, ...], dtype:DType, *regs:UOp) -> UOp:
-    params = [UOp.param(r.arg.slot, dtype, name=r.arg.name, addrspace=AddrSpace.REG) if r.op is Ops.BUFFER else r for r in regs]
-    native_src = params[0].after(*params[1:]) if params else UOp.param(-1, dtype)
-    return UOp.native(op, native_src).call(*src)
+    native = UOp.native(op, regs[0].cast(dtype).after(*regs[1:])) if regs else UOp.native(op, dtype=dtype)
+    return native.call(*src)
   def contract(self, *rngs:UOp):
     assert all(x.axis_type == AxisType.UPCAST for x in rngs), "all contract ranges must be upcast"
     return UOp.stack(*[self.substitute(dict(zip(rngs, [r.const_like(i) for r,i in zip(rngs, idx)])))
@@ -1894,10 +1893,13 @@ pm_flatten_linear = PatternMatcher([
 ])
 
 def resolve_returned_after(r:UOp, t:UOp) -> UOp|None:
-  """Extract a call output's matching store, preserving writes to the enclosing scope's storage (PARAMs and EXTERNs)."""
+  """A call output is its target after the matching store, or the stored value if that store writes all of a private target in order."""
   stores = [st for st in t.src if st.op is Ops.STORE and st.src[0].unsharded_base is r.unsharded_base]
   if len(stores) != 1: return None
-  return r.after(stores[0]) if r.unsharded_base.op in {Ops.PARAM, Ops.EXTERN} else stores[0].src[1]
+  dst = stores[0].src[0]
+  while dst.op is Ops.RESHAPE: dst = dst.src[0]  # storage is flat, its shaped views are reshapes of it
+  if dst is r and r.storage_base.op not in {Ops.PARAM, Ops.EXTERN}: return stores[0].src[1].reshape(r.shape)
+  return r.after(stores[0])
 
 # a store's storage keeps the views and drops AFTERs (they only sequence stores)
 pm_drop_after = PatternMatcher([(UPat(Ops.AFTER, name="a"), lambda a: a.src[0])])

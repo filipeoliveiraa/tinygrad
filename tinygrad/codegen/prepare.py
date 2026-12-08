@@ -3,7 +3,8 @@ from tinygrad.dtype import AddrSpace, dtypes, to_dtype
 from tinygrad.uop.ops import PatternMatcher, UPat, Ops, UOp, GroupOp, graph_rewrite, rewrite_group, identity_element, resolve_returned_after
 from tinygrad.uop.movement import mop_cleanup
 from tinygrad.uop.symbolic import symbolic
-from tinygrad.helpers import prod, getenv, all_int, DEBUG, SPLIT_REDUCEOP, OPENPILOT_HACKS, FLOAT16, argsort, dedup
+from tinygrad.helpers import prod, all_int, DEBUG, SPLIT_REDUCEOP, OPENPILOT_HACKS, FLOAT16, argsort, dedup
+from tinygrad.helpers import REDUCEOP_SPLIT_THRESHOLD, REDUCEOP_SPLIT_SIZE
 from tinygrad.codegen.indexing import apply_movement_op
 from tinygrad.codegen.allreduce import create_allreduce_function
 from tinygrad.codegen.multi import multi_pm
@@ -40,6 +41,10 @@ def walk_mop(u:UOp):
   if u.op in GroupOp.Movement or u.op in {Ops.INDEX, Ops.UNSHARD, Ops.BITCAST}: return walk_mop(u.src[0])
   if u.op is Ops.AFTER and (b:=walk_mop(u.src[0])) is not u.src[0]: return b.after(*u.src[1:])
   return u
+
+def strip_zero_offset_shrink(x:UOp) -> UOp:
+  if x.op is Ops.MSTACK: return x.replace(src=tuple(map(strip_zero_offset_shrink, x.src)))
+  return x.src[0] if x.op is Ops.SHRINK and (x.marg[0][0], *x.shape[1:]) == (0, *x.src[0].shape[1:]) else x
 
 def found_after(ctx:dict[UOp, UOp], after:UOp, src:UOp):
   if (x:=src).op is Ops.CAST and x.dtype == dtypes.half and FLOAT16: x, after = x.src[0], after.cast(dtypes.float)
@@ -100,7 +105,7 @@ pm_mops = PatternMatcher([
 
 def split_reduceop(reduce:UOp, x:UOp):
   if prod(reduce.shape) == 0: return None
-  if not SPLIT_REDUCEOP or not all_int(x.shape) or prod(x.shape[:reduce.arg[1]])<getenv("REDUCEOP_SPLIT_THRESHOLD", 32768): return None
+  if not SPLIT_REDUCEOP or not all_int(x.shape) or prod(x.shape[:reduce.arg[1]])<REDUCEOP_SPLIT_THRESHOLD.value: return None
   # if there are few globals, make some reduces into globals by splitting into two kernels
   # cap output buffer to 2**22: heuristic number of global outputs to achieve max occupancy with enough locals+upcasts for gemm
   #   ~2**10 should be enough if GROUP is used
@@ -114,7 +119,7 @@ def split_reduceop(reduce:UOp, x:UOp):
   is_expanded = [r not in UOp.sink(*idxs).ranges for r in rngs]
 
   if not (split_candidates:=[(i,d) for i in range(reduce.arg[1])
-                             for d in range(min(256,2**getenv("REDUCEOP_SPLIT_SIZE",22)//prod(reduce.shape)),8-1,-1)
+                             for d in range(min(256,2**REDUCEOP_SPLIT_SIZE.value//prod(reduce.shape)),8-1,-1)
                              if x.shape[i]%d==0 and not is_expanded[i]]): return None
   dim_to_split, divisor = split_candidates[0]
   splitted = x.unflatten(dim_to_split, (divisor, -1)).permute(tuple([d for d in range(x.ndim+1) if d!=dim_to_split]+[dim_to_split]))
@@ -257,6 +262,9 @@ earliest_rewrites = mop_cleanup+PatternMatcher([
    lambda reduce,x: reduce.const_like(identity_element(reduce.arg[0], reduce.dtype)) if 0 in x.shape and 0 not in reduce.shape else None),
   # handle size 0
   (UPat(GroupOp.All-{Ops.SINK}, name="x"), lambda x: x.const_like(0) if x._shape is not None and 0 in x.shape else None),
+
+  # strip zero-offset shrinks from CALL srcs
+  (UPat(Ops.CALL, name="x"), lambda x: x.replace(src=(x.body, *[strip_zero_offset_shrink(s) for s in x.src_without_body]))),
 
   # remove movement ops from SINK/AFTER. TODO: should be generic
   (UPat(Ops.SINK, name="s"), lambda s: s.replace(src=tuple(walk_mop(u) for u in s.src if u.op is not Ops.NOOP))),

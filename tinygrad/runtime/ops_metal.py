@@ -23,7 +23,7 @@ DLL("CoreGraphics", "CoreGraphics")
 def to_ns_str(s:str): return ctypes.cast(objc.msg("stringWithUTF8String:")(metal.NSString._objc_class_, s.encode()), metal.NSString).own()
 def checked(fn, *args): # fn(*args, &error), raised if set
   ret = fn(*args, ctypes.byref(err:=metal.NSError()))
-  if err.value is not None: raise RuntimeError(bytes(objc.msg("UTF8String", ctypes.c_char_p)(err.localizedDescription())).decode())
+  if err.value is not None: raise RuntimeError(objc.msg("UTF8String", ctypes.c_char_p)(err.localizedDescription()).decode())
   return ret
 
 class MetalCompiler(Compiler):
@@ -45,9 +45,9 @@ class MetalCompiler(Compiler):
     def callback(blockptr, error, dataPtr, dataLen, errorMessage):
       nonlocal ret
       if error == 0:
-        reply = bytes(to_mv(dataPtr, dataLen))
+        reply = to_mv(dataPtr, dataLen)
         # offset from beginning to data = header size + warning size
-        ret = reply[sum(struct.unpack('<LL', reply[8:16])):]
+        ret = bytes(reply[sum(struct.unpack('<LL', reply[8:16])):])
       else:
         ret = CompileError(errorMessage.decode())
 

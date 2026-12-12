@@ -16,7 +16,7 @@ from tinygrad.codegen.hcq2 import unwrap_lane, get_call_arg_uops, get_call_outs_
 
 def get_call_kernels(call:UOp) -> list[tuple[str, tuple|None]]:
   if call.arg.hcq is not None: # the submitter itself, then every kernel it enqueues
-    kernels:list[tuple[str, tuple|None]] = [(Device[call.arg.hcq.device[0]].host, None)]
+    kernels:list[tuple[str, tuple|None]] = [(host_of(call.arg.hcq.device[0]), None)]
     return kernels + [(d, (name, estimates, key, bufs, io)) for d,name,estimates,_,key,bufs,io in call.arg.hcq.kernels]
   ast = call.body
   if ast.op is Ops.NATIVE and ast.arg.code == "validate": return []
@@ -133,12 +133,11 @@ def exec_validate(ctx:ExecContext, call:UOp, ast:UOp) -> list[float|None]:
 
 def exec_hcq(ctx:ExecContext, call:UOp, ast:UOp) -> list[float|None]:
   info = call.arg.hcq
-  ctx = replace(ctx, wait=ctx.wait and not info.skip_wait,
-                var_vals={**ctx.var_vals, **{k: v for d in info.device for k, v in Device[d].var_vals.items()}})
+  if ctx.wait and info.skip_wait: ctx = replace(ctx, wait=False)
   slots = {d: cast(Buffer, s.buffer) for d, s in zip(info.device, call.src[1:])} if info.kernels and info.kernels[0][3] else {}
   if PROFILE:
     for d in {d for d, _, _, prof, *_ in info.kernels if prof and (slots[d], prof[0]) in Device[d].prof_ents}: Device[d].synchronize()
-  ets = exec_kernel(ctx, call, ast, device=Device[info.device[0]].host)
+  ets = exec_kernel(ctx, call, ast, device=host_of(info.device[0]))
   if not (ctx.wait or PROFILE): return ets
 
   for d, name, _, prof, pkey, *_ in info.kernels:
@@ -174,8 +173,10 @@ def resolve_extern(ctx:LinkCtx, b:UOp) -> UOp:
     if (i:=b.arg.slot) >= len(ctx.inputs) or (a:=ctx.inputs[i]).as_extern(i) is not b:
       raise RuntimeError(f"extern {i} must match its EXTERN, {b.dtype} {b.shape} on {b.device}, got {ctx.inputs[i:i+1] or 'nothing'}")
     return UOp.const(a.arg.val, b.dtype) if a.is_bound_var else a
-  owned = Compiled.link_bufs[b.arg.name if b.arg.name in Compiled.link_bufs else to_name(b.device, b.arg.name)]
-  return UOp.from_buffer(owned if isinstance(owned, Buffer) else owned(b), b.dtype, host_of())
+
+  if (owned:=Compiled.link_bufs.get(b.arg.name)) is None: owned = Compiled.link_bufs[to_name(b.device, b.arg.name)]
+  if callable(owned): owned = owned(b)
+  return UOp.const(owned, b.dtype) if isinstance(owned, int) else UOp.from_buffer(owned, b.dtype, host_of())
 
 def resolve_getaddr(ctx:LinkCtx, g:UOp) -> UOp|None:
   if (base:=unwrap_lane(g.src[0])[0]).op is not Ops.BUFFER: return None # input address, resolved per run

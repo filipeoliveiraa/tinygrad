@@ -1585,6 +1585,18 @@ class TestStoreLoadFolding(unittest.TestCase):
     self.assertEqual(graph_rewrite(index.store(index.load() + UOp.const(1)), sym).op, Ops.STORE)
 
 class TestMoveWhereOnLoad(unittest.TestCase):
+  def test_negative_zero_fnuz(self):
+    r = UOp.range(8, 0)
+    load = UOp.param(0, dtypes.fp8e4m3fnuz, 8).index(r)
+    self.assertIsNotNone(pm_move_where_on_load.rewrite((r < 4).where(load, -0.0)))  # fnuz has no -0.0
+    self.assertIsNone(pm_move_where_on_load.rewrite((r < 4).where(load.cast(dtypes.float), -0.0)))
+
+  def test_relu_needs_pos_zero(self):
+    r, buf = UOp.range(8, 0), UOp.param(0, dtypes.float, 8)
+    relu = pm_move_where_on_load.rewrite((r < 4).where(UOp.const(0.0).maximum(buf.index(r)), 0))
+    self.assertIs(relu.simplify(), UOp.const(0.0).maximum(buf.index(r.valid(r < 4))))
+    self.assertIsNone(pm_move_where_on_load.rewrite((r < 4).where(UOp.const(-0.0).maximum(buf.index(r)), 0)))  # MAX(-0.0, +0) can be -0.0
+
   def test_bool_index_preserves_dtype(self):
     buf = UOp.param(0, dtypes.bool, 8)
     a = Variable("a", 0, 7)
